@@ -2,8 +2,9 @@
 
 Hier gibt es eine Übersicht der Änderungen zwischen den Versionen.
 
-## dd.mm.yyyy - v1.5.1
+## 11.12.2026 - v1.6.0
 
+- Feature: Übersetzungen DE/EN für den Administrationsbereich (#41)
 - Fix: Das Anlegen von (langen) Serienterminen mit großen Bildern funktioniert wieder (#35).
 - Beim Anlegen eines Serientermins zeigt ein Hinweisdialog mit Ladeanimation, dass der Vorgang einige Momente dauern kann und das Browserfenster nicht geschlossen werden sollte.
 - Fehlerbehebung: Beim Ändern des Status von Terminen gehen Bilder nicht verloren.
