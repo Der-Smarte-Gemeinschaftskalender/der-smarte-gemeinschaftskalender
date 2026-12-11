@@ -1,5 +1,8 @@
 import zod from '@/lib/zod';
+import i18n, { isDe } from '@/i18n';
 import { stripHtml } from '@/lib/helper';
+import { INSTANCE_TIMEZONE } from '@/lib/timezone';
+import { mimeTypes } from '@/types/File';
 import {
     mobilizon_category_options,
     mobilizon_event_join_options,
@@ -18,7 +21,7 @@ export const addressDefaults = {
     street: '',
     type: EventPlaceType.OFFICE,
     geom: '',
-    timezone: 'Europe/Berlin',
+    timezone: INSTANCE_TIMEZONE,
     id: null,
 };
 
@@ -47,7 +50,7 @@ export const AddressFormSchema = zod
             ctx.addIssue({
                 code: zod.ZodIssueCode.custom,
                 message:
-                    'Die Adresse konnte keinem Ort zugeordnet werden. Wählen einen Vorschlag aus der Liste aus. Die Vorschläge erscheinen nur, wenn eine Adresse eingeben wurde, die in OpenStreetMap hinterlegt ist.',
+                    'validation.address.notGeocoded',
             });
         }
     });
@@ -59,27 +62,51 @@ export const pictureDefaults = {
     alt: '',
 };
 
+export const PICTURE_MAX_BYTES = 2_097_152;
+export const PICTURE_ALLOWED_MIME_TYPES = ['image/gif', 'image/png', 'image/jpeg', 'image/webp'];
+
+const describeFileFormat = (file: File): string => {
+    const knownFormat = mimeTypes[file.type];
+    if (knownFormat) return knownFormat;
+
+    const extension = file.name.includes('.') ? file.name.split('.').pop() : '';
+    return extension ? extension.toUpperCase() : file.type || i18n.global.t('app.shared.fileFormats.unknown');
+};
+
+export const validatePictureFile = (file: File | undefined, ctx: zod.RefinementCtx): void => {
+    if (!file) return;
+
+    if (!(file instanceof File) || file.size === 0) {
+        ctx.addIssue({
+            code: zod.ZodIssueCode.custom,
+            message:
+                'validation.picture.unreadable',
+        });
+        return;
+    }
+
+    if (!PICTURE_ALLOWED_MIME_TYPES.includes(file.type)) {
+        ctx.addIssue({
+            code: zod.ZodIssueCode.custom,
+            message: i18n.global.t('validation.picture.unsupportedFormat', { format: describeFileFormat(file) }),
+        });
+        return;
+    }
+
+    if (file.size >= PICTURE_MAX_BYTES) {
+        const sizeInMb = (file.size / 1_048_576).toFixed(1).replace('.', isDe() ? ',' : '.');
+        ctx.addIssue({
+            code: zod.ZodIssueCode.custom,
+            message: i18n.global.t('validation.picture.tooLarge', { size: sizeInMb }),
+        });
+    }
+};
+
 export const PictureSchema = zod.object({
     name: zod.string().nonempty().default(pictureDefaults.name),
     alt: zod.string().nullable().default(pictureDefaults.alt),
     url: zod.string().optional(),
-    file: zod
-        .instanceof(File)
-        .optional()
-        .refine(
-            (file) => {
-                if (!file) return true;
-
-                const maxSize = 2_097_152;
-                const allowed = ['image/gif', 'image/png', 'image/jpeg', 'image/webp'];
-
-                return file instanceof File && maxSize > file.size && file.size > 0 && allowed.includes(file.type);
-            },
-            {
-                message: 'Bitte eine gültige Bilddatei (max. 2 MB) auswählen.',
-                params: { mimeType: 'image/jpeg, image/png' },
-            }
-        ),
+    file: zod.instanceof(File).optional().superRefine(validatePictureFile),
 });
 
 export const mobilizonFieldsDefaults = {
@@ -97,23 +124,7 @@ export const mobilizonFieldsDefaults = {
 };
 
 export const MobilizonFieldsFormSchema = zod.object({
-    picture: zod
-        .instanceof(File)
-        .optional()
-        .refine(
-            (file) => {
-                if (!file) return true;
-
-                const maxSize = 2_097_152;
-                const allowed = ['image/gif', 'image/png', 'image/jpeg', 'image/webp'];
-
-                return file instanceof File && maxSize > file.size && file.size > 0 && allowed.includes(file.type);
-            },
-            {
-                message: 'Bitte eine gültige Bilddatei (max. 2 MB) auswählen.',
-                params: { mimeType: 'image/jpeg, image/png' },
-            }
-        ),
+    picture: zod.instanceof(File).optional().superRefine(validatePictureFile),
     pictureAlt: zod.string().optional().default(mobilizonFieldsDefaults.pictureAlt),
     description: zod.string().default(mobilizonFieldsDefaults.description),
     category: zod.string().nonempty().default(mobilizonFieldsDefaults.category),
@@ -126,7 +137,7 @@ export const MobilizonFieldsFormSchema = zod.object({
         .nullable()
         .optional()
         .refine((val) => !val || /^(https?:\/\/)([\w-]+\.)+[\w-]{2,}(\/[\w.-]*)*(\?.*)?$/.test(val), {
-            message: 'Bei Angabe einer externen Teilnahme-URL bitte eine gültige URL eingeben.',
+            message: 'validation.url.externalParticipation',
         }),
     visibility: zod.string().nonempty().default(mobilizonFieldsDefaults.visibility),
     physicalAddress: AddressFormSchema.nullable().optional(),
@@ -134,9 +145,10 @@ export const MobilizonFieldsFormSchema = zod.object({
         .string()
         .nullable()
         .refine((val) => !val || /^(https?:\/\/)([\w-]+\.)+[\w-]{2,}(\/[\w.-]*)*(\?.*)?$/.test(val), {
-            message: 'Bei Angabe einer Online-Adresse bitte eine gültige URL eingeben.',
+            message: 'validation.url.onlineAddress',
         })
         .default(mobilizonFieldsDefaults.onlineAddress),
+    timezone: zod.string().nonempty().default(INSTANCE_TIMEZONE),
 });
 
 export type MobilizonFieldsForm = zod.infer<typeof MobilizonFieldsFormSchema>;
@@ -145,7 +157,7 @@ export const MobilizonFieldsSchema = zod.object({
     picture: PictureSchema.optional().nullable(),
     description: zod
         .string()
-        .refine((val) => stripHtml(val).length > 0, { message: 'Die Beschreibung darf nicht leer sein.' }),
+        .refine((val) => stripHtml(val).length > 0, { message: 'validation.description.notEmpty' }),
     category: zod.string().nonempty(),
     joinOptions: zod.string().nonempty(),
     externalParticipationUrl: zod
@@ -153,7 +165,7 @@ export const MobilizonFieldsSchema = zod.object({
         .optional()
         .nullable()
         .refine((val) => !val || /^(https?:\/\/)([\w-]+\.)+[\w-]{2,}(\/[\w.-]*)*(\?.*)?$/.test(val), {
-            message: 'Bei Angabe einer externen Teilnahme-URL bitte eine gültige URL eingeben.',
+            message: 'validation.url.externalParticipation',
         }),
     language: zod.string().nonempty(),
     status: zod.string().nonempty(),
@@ -164,9 +176,15 @@ export const MobilizonFieldsSchema = zod.object({
         .nullable()
         .optional()
         .refine((val) => !val || /^(https?:\/\/)([\w-]+\.)+[\w-]{2,}(\/[\w.-]*)*(\?.*)?$/.test(val), {
-            message: 'Bei Angabe einer Online-Adresse bitte eine gültige URL eingeben.',
+            message: 'validation.url.onlineAddress',
         }),
     physicalAddress: AddressFormSchema.optional().nullable(),
+    options: zod
+        .object({
+            timezone: zod.string().nullable().optional(),
+        })
+        .optional()
+        .nullable(),
 });
 
 export type MobilizonFields = zod.infer<typeof MobilizonFieldsSchema>;

@@ -6,12 +6,12 @@ use App\Models\CreatedEvent;
 use App\Models\Mobilizon;
 use App\Models\MobilizonTag;
 use App\Models\SingleEvent;
-use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controllers\HasMiddleware;
 use Illuminate\Routing\Controllers\Middleware;
 use App\Services\ApprovalRequestService;
+use App\Support\EventDateTime;
 use Log;
 use Throwable;
 
@@ -61,12 +61,16 @@ class SingleEventController extends Controller implements HasMiddleware
             ]);
         } catch (Throwable $e) {
             Log::error("Error showing single event: " . $e->getMessage());
-            return response()->json(['error' => 'Event not found'], 404);
+            return response()->json(['error' => __('messages.events.notFound')], 404);
         }
     }
 
     public function store(Request $request): JsonResponse
     {
+        if ($invalidPictureResponse = CreatedEventController::rejectInvalidPictureUpload($request)) {
+            return $invalidPictureResponse;
+        }
+
         // Strict mode: create approval request instead of event
         if (config('dsg.strict_mode')) {
             $approvalRequestService = new ApprovalRequestService();
@@ -90,6 +94,8 @@ class SingleEventController extends Controller implements HasMiddleware
         // Standard mode: create event directly
         $mobilizonFields = $request->input('mobilizon_fields');
         $mobilizonFields['description'] = $mobilizonFields['description'] ?? '';
+        $timezone = CreatedEventController::eventTimezone($request);
+        $mobilizonFields['options']['timezone'] = $timezone;
 
         try {
             $mclient = Mobilizon::getInstance();
@@ -103,7 +109,7 @@ class SingleEventController extends Controller implements HasMiddleware
 
             $eventData = CreatedEventController::buildMobilizonEventData($request, $singleEvent, $mclient);
 
-            $eventStart = Carbon::parse($request->get('start') . ' ' . $request->get('time'));
+            $eventStart = EventDateTime::fromDateAndTime($request->get('start'), $request->get('time'), $timezone);
 
             $createdEvent = new CreatedEvent();
             $createdEvent->single_events_id = $singleEvent->id;
@@ -117,7 +123,8 @@ class SingleEventController extends Controller implements HasMiddleware
                 MobilizonTag::saveTags($mobilizonFields['tags'], (int)$request->get('mobilizon_group_id'));
             }
 
-            $mresponse = $mclient->createEvent($eventData, $request->hasFile('mobilizon_fields.picture.media.file'));
+            $uploadPicture = $request->hasFile('mobilizon_fields.picture.media.file');
+            $mresponse = $mclient->createEvent($eventData, $uploadPicture);
             if ($mclient->hasError($mresponse)) {
                 $singleEvent->delete();
                 $createdEvent->delete();
@@ -132,6 +139,18 @@ class SingleEventController extends Controller implements HasMiddleware
                 $mobilizonFields['picture'] = $mresponse['data']['createEvent']['picture'] ?? null;
                 $singleEvent->mobilizon_fields = $mobilizonFields;
 
+                if ($uploadPicture && empty($mobilizonFields['picture'])) {
+                    Log::error('Mobilizon hat das hochgeladene Bild nicht übernommen (Einzeltermin ' . $singleEvent->id . ')');
+
+                    $mclient->deleteEvent($createdEvent->mobilizon_id);
+                    $createdEvent->delete();
+                    $singleEvent->delete();
+
+                    return response()->json([
+                        'error' => __('messages.events.imageSaveFailed')
+                    ], 422);
+                }
+
                 $singleEvent->save();
                 $createdEvent->save();
             }
@@ -143,7 +162,7 @@ class SingleEventController extends Controller implements HasMiddleware
 
             Log::error("Error creating single event: " . $e->getMessage());
             return response()->json([
-                'error' => 'Failed to create event',
+                'error' => __('messages.events.createFailed'),
                 'details' => $e->getMessage()
             ], 500);
         }

@@ -14,6 +14,7 @@ use Illuminate\Http\Request;
 use Illuminate\Routing\Controllers\HasMiddleware;
 use Illuminate\Routing\Controllers\Middleware;
 use App\Enums\Intervall;
+use App\Support\EventDateTime;
 use Illuminate\Support\Facades\Log;
 
 class SeriesEventController extends Controller implements HasMiddleware
@@ -66,6 +67,10 @@ class SeriesEventController extends Controller implements HasMiddleware
 
     public function create(Request $request): JsonResponse
     {
+        if ($invalidPictureResponse = CreatedEventController::rejectInvalidPictureUpload($request)) {
+            return $invalidPictureResponse;
+        }
+
         $request->merge([
             'monthly_use_start_date_as_default' => $request->boolean('monthly_use_start_date_as_default'),
         ]);
@@ -81,7 +86,7 @@ class SeriesEventController extends Controller implements HasMiddleware
 
         if (Intervall::validate($request->get('intervall')) === false) {
             return response()->json([
-                'error' => 'Ungültiges Intervall.'
+                'error' => __('messages.series.invalidInterval')
             ], 400);
         }
 
@@ -96,9 +101,10 @@ class SeriesEventController extends Controller implements HasMiddleware
 
         $monthlyWeeks = array_values(array_unique(array_map('intval', $monthlyWeeksInput)));
         $mclient = Mobilizon::getInstance();
+        $timezone = CreatedEventController::eventTimezone($request);
 
-        $start = Carbon::parse($request->get('start') . ' ' . $request->get('time'));
-        $end = Carbon::parse($request->get('end'));
+        $start = EventDateTime::fromDateAndTime($request->get('start'), $request->get('time'), $timezone);
+        $end = Carbon::parse($request->get('end'), $timezone);
         $period = CarbonPeriod::create($start, '1 day', $end->copy()->endOfDay());
 
         $durationSeperated = explode(':', $request->input('duration'));
@@ -106,19 +112,19 @@ class SeriesEventController extends Controller implements HasMiddleware
 
         $mobilizonFields = $request->input('mobilizon_fields');
         $mobilizonFields['description'] = $mobilizonFields['description'] ?: '';
+        $mobilizonFields['options']['timezone'] = $timezone;
 
         // Collect matching event dates first
         $eventDates = [];
         foreach ($period as $eventDate) {
             // Default and new behavior are similar
             if ($intervall === Intervall::WEEKLY->getLabel() && $weeklyDay != $eventDate->dayOfWeek) continue;
-            
+
             if ($intervall === Intervall::MONTHLY->getLabel()) {
                 // Default behavior
                 if ($monthlyUseStartDateAsDefault) {
                     if ($start->day != $eventDate->day) continue;
-                }
-                else {
+                } else {
                     if ($eventDate->dayOfWeek != $monthlyWeekDay) continue;
 
                     $isMatchingWeek = false;
@@ -152,7 +158,7 @@ class SeriesEventController extends Controller implements HasMiddleware
 
         if (empty($eventDates)) {
             return response()->json([
-                'error' => 'Es wurde kein Termin erstellt. Bitte überprüfe deine Angaben zum Intervall.'
+                'error' => __('messages.series.noEventCreated')
             ], 400);
         }
 
@@ -174,7 +180,7 @@ class SeriesEventController extends Controller implements HasMiddleware
 
             if (empty($eventDates)) {
                 return response()->json([
-                    'error' => 'Es wurden keine Termine erstellt. Alle Termine fallen auf Feiertage oder in Schulferien.',
+                    'error' => __('messages.series.allEventsOnHolidays'),
                 ], 422);
             }
         }
@@ -202,12 +208,18 @@ class SeriesEventController extends Controller implements HasMiddleware
         $pictureResponse = null;
 
         foreach ($eventDates as $dateString) {
-            $eventDate = Carbon::parse($dateString . ' ' . $request->get('time'));
+            $eventDate = EventDateTime::fromDateAndTime($dateString, $request->get('time'), $timezone);
 
             $eventData = CreatedEventController::buildMobilizonEventData($request, $seriesEvent, $mclient, [
                 "beginsOn"  => $eventDate->toAtomString(),
                 "endsOn"    => $eventDate->copy()->addMinutes($durationMinutes)->toAtomString()
             ]);
+
+            $uploadPicture = $request->hasFile('mobilizon_fields.picture.media.file');
+            if (!empty($pictureResponse['uuid'])) {
+                $eventData['picture'] = ['mediaUuid' => $pictureResponse['uuid']];
+                $uploadPicture = false;
+            }
 
             $createdEvent = new CreatedEvent();
             $createdEvent->series_events_id = $seriesEvent->id;
@@ -221,7 +233,7 @@ class SeriesEventController extends Controller implements HasMiddleware
                 MobilizonTag::saveTags($mobilizonFields['tags'], (int)$request->input('mobilizon_group_id'));
             }
 
-            $mresponse = $mclient->createEvent($eventData, $request->hasFile('mobilizon_fields.picture.media.file'));
+            $mresponse = $mclient->createEvent($eventData, $uploadPicture);
 
             if ($mclient->hasError($mresponse)) {
                 $createdEvent->delete();
@@ -238,6 +250,16 @@ class SeriesEventController extends Controller implements HasMiddleware
                 }
 
                 $createdEvent->save();
+
+                // Create error message if the picture was not accepted by Mobilizon for any of the events
+                if ($uploadPicture && empty($pictureResponse)) {
+                    Log::error('Mobilizon hat das hochgeladene Bild nicht übernommen (Serientermin ' . $seriesEvent->id . ')');
+                    $this->rollbackSeriesEvent($seriesEvent, $mclient);
+
+                    return response()->json([
+                        'error' => __('messages.series.imageSaveFailed')
+                    ], 422);
+                }
             }
         }
 
@@ -252,6 +274,27 @@ class SeriesEventController extends Controller implements HasMiddleware
         return response()->json($response);
     }
 
+    /**
+     * Entfernt eine angefangene Serie samt bereits erstellter Mobilizon-Veranstaltungen,
+     * damit beim Abbruch keine unvollständige Serie zurückbleibt.
+     */
+    private function rollbackSeriesEvent(SeriesEvent $seriesEvent, Mobilizon $mclient): void
+    {
+        foreach ($seriesEvent->created_events()->get() as $createdEvent) {
+            if ($createdEvent->mobilizon_id) {
+                $mresponse = $mclient->deleteEvent($createdEvent->mobilizon_id);
+
+                if ($mclient->hasError($mresponse)) {
+                    Log::error("Rollback: Mobilizon-Veranstaltung {$createdEvent->mobilizon_id} konnte nicht gelöscht werden: " . $mclient->getError($mresponse));
+                }
+            }
+
+            $createdEvent->delete();
+        }
+
+        $seriesEvent->delete();
+    }
+
     public function delete(SeriesEvent $seriesEvent): JsonResponse
     {
         $mclient = Mobilizon::getInstance();
@@ -262,7 +305,7 @@ class SeriesEventController extends Controller implements HasMiddleware
             if ($mclient->hasError($mresponse) && $mclient->getError($mresponse) !== 'Veranstaltung nicht gefunden') {
                 Log::error("Error deleting event with Mobilizon ID {$createdEvent->mobilizon_id}: " . $mclient->getError($mresponse));
                 return response()->json([
-                    'error' => "Fehler beim Löschen der Veranstaltung mit Mobilizon ID {$createdEvent->mobilizon_id}: " . $mclient->getError($mresponse)
+                    'error' => __('messages.events.deleteFailed', ['id' => $createdEvent->mobilizon_id, 'error' => $mclient->getError($mresponse)])
                 ]);
             }
 
@@ -272,14 +315,14 @@ class SeriesEventController extends Controller implements HasMiddleware
         $seriesEvent->delete();
 
         return response()->json([
-            'success' => 'Alle Veranstaltungen der Serie wurden erfolgreich gelöscht.'
+            'success' => __('messages.series.deleted')
         ]);
     }
 
     public function fetchStateHolidays(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'state' => 'string|in:all_states,none,sh,hh,nw,he,rp,by,sl,bw,th,st,sn,be,bb,mv,ni,augsburg',
+            'state' => 'required|string|in:all_states,none,sh,hh,nw,he,rp,by,sl,bw,th,st,sn,be,bb,mv,ni,augsburg',
         ]);
 
         $state = $validated['state'];
@@ -295,7 +338,7 @@ class SeriesEventController extends Controller implements HasMiddleware
         } catch (\Exception $e) {
             Log::error("Error fetching holidays for state {$state}: " . $e->getMessage());
             return response()->json([
-                'error' => 'Fehler beim Abrufen der Feiertage. Bitte versuche es später erneut.'
+                'error' => __('messages.series.holidaysFetchFailed')
             ], 500);
         }
     }

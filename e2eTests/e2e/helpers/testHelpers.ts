@@ -1,8 +1,9 @@
-import { Page, expect } from '@playwright/test';
+import { Locator, Page, Request, expect } from '@playwright/test';
 import dotenv from 'dotenv';
 
 export interface TestConfig {
     siteUrl: string;
+    siteTitle?: string;
     adminEmail?: string;
     adminPassword?: string;
     userEmail?: string;
@@ -23,6 +24,7 @@ export function loadEnv(): TestConfig {
     try {
         dotenv.config();
         const rawSiteUrl = process.env.SITE_URL;
+        const siteTitle = process.env.SITE_TITLE;
         const adminEmail = process.env.ADMIN_EMAIL;
         const adminPassword = process.env.ADMIN_PASSWORD;
         const userEmail = process.env.USER_EMAIL;
@@ -39,6 +41,7 @@ export function loadEnv(): TestConfig {
 
         return {
             siteUrl,
+            siteTitle,
             adminEmail,
             adminPassword,
             userEmail,
@@ -74,7 +77,8 @@ export async function login(page: Page, config: TestConfig, userType: 'admin' | 
 
     await page.goto(config.siteUrl);
     await page.getByRole('link').getByText('Zum internen Bereich').click();
-    await expect(page).toHaveURL(/.*\/login/);
+    // Unter Last lädt die App den Login-Chunk spürbar langsamer als die Standard-5s der Expects.
+    await expect(page).toHaveURL(/.*\/login/, { timeout: 15000 });
 
     await page.locator('#email').fill(email);
     await page.locator('#password').fill(password);
@@ -151,15 +155,17 @@ export async function fillEventForm(page: Page, data: EventFormData): Promise<vo
     }
 
     if (data.date) {
-        await page.locator('#start').pressSequentially(data.date.day, { delay: 150 });
-        await page.locator("input[placeholder='hh']").first().pressSequentially(data.date.startHour, { delay: 150 });
-        await page.locator("input[placeholder='mm']").first().pressSequentially(data.date.startMinute, { delay: 150 });
+        await fillDateInput(page.locator('#start'), data.date.day);
+        // fill() statt pressSequentially(): Die Felder sind vorbelegt (Startzeit = aktuelle volle Stunde),
+        // getippte Ziffern würden angehängt und von InputTime auf das Maximum (23) geklemmt.
+        await page.locator("input[placeholder='hh']").first().fill(data.date.startHour);
+        await page.locator("input[placeholder='mm']").first().fill(data.date.startMinute);
 
         if (data.date.durationHours) {
-            await page.locator("input[placeholder='hh']").nth(1).pressSequentially(data.date.durationHours);
+            await page.locator("input[placeholder='hh']").nth(1).fill(data.date.durationHours);
         }
         if (data.date.durationMinutes) {
-            await page.locator("input[placeholder='mm']").nth(1).pressSequentially(data.date.durationMinutes);
+            await page.locator("input[placeholder='mm']").nth(1).fill(data.date.durationMinutes);
         }
     }
 
@@ -173,19 +179,89 @@ export async function fillEventForm(page: Page, data: EventFormData): Promise<vo
 
         await page.waitForTimeout(3000);
         await page.waitForSelector('ul.z-10.w-full.border.list-none.absolute:visible', { timeout: 10000 });
-        await page.waitForSelector(`text=${data.location.confirmationAddress}`, { timeout: 10000 });
-        await page.getByText(data.location.confirmationAddress).click();
+        const suggestionItem = page
+            .locator('ul.z-10.w-full.border.list-none.absolute li', { hasText: data.location.confirmationAddress })
+            .first();
+        await suggestionItem.waitFor({ timeout: 10000 });
+        await suggestionItem.click();
     }
 }
 
-export async function submitSingleEvent(page: Page): Promise<void> {
+/**
+ * Ein Serientermin wird angelegt, indem jeder Termin der Serie einzeln in Mobilizon erstellt wird.
+ * Das dauert deutlich länger als ein einzelner Request - vor allem mit Bild und bei langen Serien.
+ */
+export const SERIES_CREATION_TIMEOUT = 120000;
+
+/** Auch ein einzelner Termin geht über das Backend an Mobilizon - unter Last dauert das deutlich länger. */
+export const EVENT_CREATION_TIMEOUT = 60000;
+
+export async function submitSingleEvent(page: Page, timeout: number = EVENT_CREATION_TIMEOUT): Promise<void> {
     await page.getByRole('button').getByText('Einzeltermin anlegen').click();
-    await expect(page).toHaveURL(/.*\/app\/single-events/);
+    // Ohne Anker würde auch die Formular-URL (/app/single-events/create) passen - der Test
+    // liefe dann auf dem noch offenen Formular weiter.
+    await expect(page).toHaveURL(/\/app\/single-events(\?.*)?$/, { timeout });
 }
 
-export async function submitSerialEvent(page: Page): Promise<void> {
+export async function submitSerialEvent(page: Page, timeout: number = SERIES_CREATION_TIMEOUT): Promise<void> {
     await page.getByRole('button').getByText('Serientermin anlegen').click();
-    await expect(page).toHaveURL(/.*\/app\/series-events/);
+    // Solange der Ladedialog offen ist, werden noch Termine angelegt und das Formular bleibt
+    // sichtbar. Erst danach wechselt die App auf die Detailseite der Serie. Ohne Anker würde
+    // auch /app/series-events/create passen und der Test würde das Formular weiter bedienen.
+    await expect(page).toHaveURL(/\/app\/series-events\/\d+(\?.*)?$/, { timeout });
+}
+
+/**
+ * Fügt Schlagwörter über die Enter-Taste hinzu (statt über den "Hinzufügen"-Button).
+ * Enter in einem Formularfeld löst im Browser den ersten Submit-Button des Formulars aus -
+ * deshalb darf im Formular kein anderer Button versehentlich vom Typ "submit" sein.
+ */
+export async function addTagsWithEnter(page: Page, tags: string[]): Promise<void> {
+    for (const tag of tags) {
+        await page.locator('#tags').fill(tag);
+        await page.locator('#tags').press('Enter');
+        await expect(page.getByRole('button', { name: tag })).toBeVisible();
+    }
+}
+
+/** Fehlermeldungen des Bildfeldes, siehe validatePictureFile in frontend/src/types/Mobilizon.ts. */
+export const PICTURE_TOO_LARGE_ERROR_MESSAGE = 'zu groß. Bitte wählen Sie ein Bild mit maximal 2 MB.';
+export const PICTURE_FORMAT_ERROR_MESSAGE = 'wird nicht unterstützt. Bitte wählen Sie ein Bild im Format JPG, PNG, GIF oder WEBP.';
+
+export async function selectEventPicture(page: Page, filePath: string): Promise<void> {
+    await page.locator('#picture').setInputFiles(filePath);
+}
+
+/**
+ * Erwartet, dass ein Serientermin mit ungültigem Bild nicht angelegt wird: Es muss eine
+ * Fehlermeldung am Bildfeld erscheinen und es darf kein Serientermin (ohne Bild) gespeichert werden.
+ */
+export async function submitSerialEventExpectingPictureError(
+    page: Page,
+    expectedMessage: string = PICTURE_FORMAT_ERROR_MESSAGE
+): Promise<void> {
+    const seriesEventRequests: string[] = [];
+    const collectSeriesEventRequests = (request: Request) => {
+        if (request.method() === 'POST' && request.url().includes('/series-events')) {
+            seriesEventRequests.push(request.url());
+        }
+    };
+
+    page.on('request', collectSeriesEventRequests);
+
+    try {
+        await page.getByRole('button').getByText('Serientermin anlegen').click();
+
+        const pictureError = page.locator('#picture-error');
+        await expect(pictureError).toBeVisible();
+        await expect(pictureError).toContainText(expectedMessage);
+
+        // Formular bleibt offen, der Serientermin wird nicht still ohne Bild gespeichert
+        await expect(page).toHaveURL(/.*\/app\/series-events\/create/);
+        expect(seriesEventRequests).toHaveLength(0);
+    } finally {
+        page.off('request', collectSeriesEventRequests);
+    }
 }
 
 export async function viewEventFromList(page: Page, eventName: string): Promise<void> {
@@ -214,14 +290,10 @@ export async function copyEventFromList(page: Page, eventName: string): Promise<
 export async function copySerialEventFromList(page: Page, eventName: string): Promise<void> {
     await page.waitForLoadState('networkidle');
 
-    const rows = await page.locator('tr.kern-table__row').all();
-    for (const row of rows) {
-        const rowText = await row.textContent();
-        if (rowText && rowText.includes(eventName)) {
-            await row.locator('.kern-icon--content-copy').first().click();
-            break;
-        }
-    }
+    // Locator statt .all(): .all() wartet nicht, nach einem reinen Hash-Wechsel ist die Tabelle unter
+    // Last oft noch nicht gerendert - dann wurde nichts geklickt. Der Locator wartet auf die Zeile.
+    const row = page.locator('tr.kern-table__row', { hasText: eventName }).first();
+    await row.locator('.kern-icon--content-copy').first().click();
     await expect(page).toHaveURL(/.*\/app\/series-events\/create\?templateEventId=.*/);
 }
 
@@ -294,7 +366,13 @@ export async function verifyEventDetails(page: Page, data: EventFormData): Promi
     if (data.imagePath) {
         const imageName = data.imagePath.split('/').pop()?.split('.')[0];
         if (imageName) {
-            await expect(page.locator(`img[src*="${imageName}"]`).first()).toBeVisible();
+            // Beim Speichern einer Bearbeitung lädt das Frontend das vorhandene Bild erneut zu
+            // Mobilizon hoch (dsgClient.ts benennt es dabei in "event_image.<ext>" um) - der
+            // ursprüngliche Dateiname steht danach nicht mehr in der URL.
+            const eventImage = page
+                .locator(`img[src*="${imageName}"], img[alt="Veranstaltungsbild"][src*="event_image"]`)
+                .first();
+            await expect(eventImage, `Bild "${imageName}" fehlt auf der Terminseite`).toBeVisible();
         }
     }
 
@@ -360,7 +438,8 @@ export async function register(page: Page, config: TestConfig, email?: string): 
 
     await page.goto(config.siteUrl);
     await page.getByRole('link').getByText('Zum internen Bereich').click();
-    await expect(page).toHaveURL(/.*\/login/);
+    // Unter Last lädt die App den Login-Chunk spürbar langsamer als die Standard-5s der Expects.
+    await expect(page).toHaveURL(/.*\/login/, { timeout: 15000 });
 
     await page.getByRole('link', { name: 'Noch kein Konto? Jetzt registrieren!' }).click();
     await expect(page).toHaveURL(/.*\/register/);
@@ -384,6 +463,18 @@ export function getFutureDate(monthsInFuture: number = 4): string {
     });
 }
 
+/**
+ * Setzt ein <input type="date"> auf ein Datum im Format TT.MM.JJJJ (wie getFutureDate es liefert).
+ * Ziffern in ein Datumsfeld zu tippen funktioniert in WebKit nicht (der Wert bleibt unverändert),
+ * fill() mit ISO-Datum funktioniert in allen Browsern.
+ */
+export async function fillDateInput(input: Locator, germanDate: string): Promise<void> {
+    if (!germanDate) return;
+
+    const [day, month, year] = germanDate.split('.');
+    await input.fill(`${year}-${month}-${day}`);
+}
+
 export async function expectErrorMessage(page: Page, errorText: string): Promise<void> {
     await expect(page.getByText(errorText)).toBeVisible();
 }
@@ -400,7 +491,8 @@ export async function viewSerialEventFromList(page: Page, eventName: string): Pr
         }
     }
 
-    await expect(page).toHaveURL(/.*\/app\/series-events\/.*/);
+    // /create würde sonst ebenfalls passen, wenn die Serie noch gar nicht angelegt ist.
+    await expect(page).toHaveURL(/\/app\/series-events\/\d+/);
     await expect(page.getByText(eventName).first()).toBeVisible();
 }
 
@@ -430,18 +522,19 @@ export async function fillSerialEventFormWithCustomDate(
     }
 
     if (data.endDate) {
-        await page.locator('#end').pressSequentially(data.endDate, { delay: 150 });
+        await fillDateInput(page.locator('#end'), data.endDate);
     }
 
     if (data.date) {
-        await page.locator("input[placeholder='hh']").first().pressSequentially(data.date.startHour, { delay: 150 });
-        await page.locator("input[placeholder='mm']").first().pressSequentially(data.date.startMinute, { delay: 150 });
+        // fill() statt pressSequentially(): siehe fillEventForm (vorbelegte Zeitfelder)
+        await page.locator("input[placeholder='hh']").first().fill(data.date.startHour);
+        await page.locator("input[placeholder='mm']").first().fill(data.date.startMinute);
 
         if (data.date.durationHours) {
-            await page.locator("input[placeholder='hh']").nth(1).pressSequentially(data.date.durationHours);
+            await page.locator("input[placeholder='hh']").nth(1).fill(data.date.durationHours);
         }
         if (data.date.durationMinutes) {
-            await page.locator("input[placeholder='mm']").nth(1).pressSequentially(data.date.durationMinutes);
+            await page.locator("input[placeholder='mm']").nth(1).fill(data.date.durationMinutes);
         }
     }
 

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { defineProps } from 'vue';
-import { mimeTypes } from '@/types/File';
+import { describeMimeType, mimeTypes } from '@/types/File';
 import FormInputLabel from '@/components/KERN/inputs/FormInputLabel.vue';
 
 interface Props {
@@ -16,13 +16,12 @@ const props = defineProps<Props>();
 
 const emit = defineEmits(['fileChange']);
 
-
 const getAccept = (): string => {
     const accept: string[] = typeof props.accept === 'string' ? props.accept.split(',') : props.accept!;
 
     const formatedAccept = accept.map((item) => {
         item = item.trim();
-        return mimeTypes[item as keyof typeof mimeTypes] ?? item;
+        return describeMimeType(item);
     });
     // remove duplicates
     const uniqueAccept = [...new Set(formatedAccept)];
@@ -33,6 +32,9 @@ const onFileChanged = ($event: Event) => {
     if (target && target.files) {
         emit('fileChange', target.files);
     }
+};
+const onClick = ($event: Event) => {
+    ($event.target as HTMLInputElement).value = '';
 };
 </script>
 
@@ -47,7 +49,7 @@ const onFileChanged = ($event: Event) => {
             :id="`input-${name}`"
             class="kern-form-input__hint w-full"
         >
-            Erlaubte Formate: {{ getAccept() }}
+            {{ $t('app.shared.file.allowedFormats', { formats: getAccept() }) }}
         </div>
 
         <input
@@ -59,6 +61,7 @@ const onFileChanged = ($event: Event) => {
             :aria-describedby="`input-${name} file-input`"
             :disabled="disabled"
             :multiple="multiple ?? false"
+            @click="onClick"
             @change="onFileChanged"
         />
     </FormInputLabel>

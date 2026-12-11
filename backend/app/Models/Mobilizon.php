@@ -72,7 +72,7 @@ class Mobilizon
                 self::$instance->getPersonId();
             } else {
                 $login = self::$instance->login($user);
-                
+
                 if (self::$instance->hasError($login)) {
                     Log::error('Mobilizon Login fehlgeschlagen für Benutzer ID ' . $user->id, [
                         'response' => $login
@@ -80,7 +80,7 @@ class Mobilizon
 
                     return self::$instance;
                 }
-   
+
                 $newAccessToken = $login['data']['login']['accessToken'];
                 self::$instance->setAccessToken($newAccessToken, $user);
                 self::$instance->getUserId();
@@ -333,12 +333,24 @@ class Mobilizon
     {
         $query = Query::query("event");
         $query->field("event")->attribute("uuid", $uuid);
-        $query->event->fields(['beginsOn', 'endsOn', 'description', 'title', 'category', 'tags', 'externalParticipationUrl', 'joinOptions', 'joinOptions', 'language', 'onlineAddress', 'status', 'url', 'physicalAddress', 'picture']);
+        $query->event->fields(['beginsOn', 'endsOn', 'description', 'title', 'category', 'tags', 'externalParticipationUrl', 'joinOptions', 'joinOptions', 'language', 'onlineAddress', 'status', 'url', 'physicalAddress', 'picture', 'options']);
         $query->event->physicalAddress->fields(['street', 'postalCode', 'locality', 'region', 'country', 'geom']);
         $query->event->tags->fields(['slug', 'title']);
         $query->event->picture->fields(['url']);
+        $query->event->options->fields(['timezone']);
 
         if ($this->debug) var_dump($query->build());
+
+        return $this->requestWithoutMedia($query->build());
+    }
+
+    public function getEventPicture(string $uuid): array
+    {
+        $query = Query::query("GetEventPicture");
+        $query->field("event")->attribute('uuid', $uuid);
+        $query->event->fields(['picture', 'options']);
+        $query->event->picture->fields(['uuid', 'url']);
+        $query->event->options->fields(['timezone']);
 
         return $this->requestWithoutMedia($query->build());
     }
@@ -399,14 +411,15 @@ class Mobilizon
             $query = Query::mutation("CreateEvent");
             $query->field("createEvent")->attributes($event);
             $query->createEvent->fields(['id', 'uuid', 'picture']);
-            $query->createEvent->picture->fields(['url', 'alt', 'name']);
+            $query->createEvent->picture->fields(['uuid', 'url', 'alt', 'name']);
 
             return $this->requestWithMedia($query->build(), $event, $file);
         }
 
         $query = Query::mutation("CreateEvent");
         $query->field("createEvent")->attributes($event);
-        $query->createEvent->fields(['id', 'uuid']);
+        $query->createEvent->fields(['id', 'uuid', 'picture']);
+        $query->createEvent->picture->fields(['uuid', 'url', 'alt', 'name']);
 
         return $this->requestWithoutMedia($query->build());
     }
@@ -420,7 +433,7 @@ class Mobilizon
             $query = Query::mutation("UpdateEvent");
             $query->field("updateEvent")->attributes($event);
             $query->updateEvent->fields(['id', 'uuid', 'picture']);
-            $query->updateEvent->picture->fields(['url', 'alt', 'name']);
+            $query->updateEvent->picture->fields(['uuid', 'url', 'alt', 'name']);
 
             return $this->requestWithMedia($query->build(), $event, $file);
         }
@@ -428,7 +441,7 @@ class Mobilizon
         $query = Query::mutation("UpdateEvent");
         $query->field("updateEvent")->attributes($event);
         $query->updateEvent->fields(['id', 'uuid', 'picture']);
-        $query->updateEvent->picture->fields(['url', 'alt', 'name']);
+        $query->updateEvent->picture->fields(['uuid', 'url', 'alt', 'name']);
 
         return $this->requestWithoutMedia($query->build());
     }
@@ -458,29 +471,29 @@ class Mobilizon
         return $this->requestWithoutMedia($query->build());
     }
 
-public function findProfileByPreferredUsername(
-    string $preferredUsername,
-    bool $local = true
-): int {
-    $query = Query::query('ListProfiles');
+    public function findProfileByPreferredUsername(
+        string $preferredUsername,
+        bool $local = true
+    ): int {
+        $query = Query::query('ListProfiles');
 
-    $query->field('persons')
-        ->attributes([
-            'preferredUsername' => $preferredUsername,
-            'local' => $local,
-            'page' => 1,
-            'limit' => 1,
-        ]);
+        $query->field('persons')
+            ->attributes([
+                'preferredUsername' => $preferredUsername,
+                'local' => $local,
+                'page' => 1,
+                'limit' => 1,
+            ]);
 
-    $query->persons->fields(['total']);
+        $query->persons->fields(['total']);
 
-    if ($this->debug) {
-        var_dump($query->build());
+        if ($this->debug) {
+            var_dump($query->build());
+        }
+
+        $response = $this->requestWithoutMedia($query->build());
+        return (int) ($response['data']['persons']['total'] ?? 0);
     }
-
-    $response = $this->requestWithoutMedia($query->build());
-    return (int) ($response['data']['persons']['total'] ?? 0);
-}
 
 
     public function hasError($response)
@@ -494,7 +507,7 @@ public function findProfileByPreferredUsername(
     }
 
     private function isRateLimitError($response): bool
-    {   
+    {
         if (!isset($response['error']) && !isset($response['errors'])) {
             return false;
         }
@@ -541,7 +554,7 @@ public function findProfileByPreferredUsername(
     public function searchAddress(?string $query, int $limit = 10): ?array
     {
         if (!$query) return null;
-        
+
         $gqlQuery = Query::query("SearchAddress");
         $gqlQuery->field("searchAddress")
             ->attributes(["query" => $query, "limit" => $limit])
@@ -585,6 +598,7 @@ public function findProfileByPreferredUsername(
         while ($retryCount <= $maxRetries) {
             try {
                 $response = $this->client->request("POST", "/api", [
+                    'timeout' => 120.0,
                     'headers' => [
                         "Authorization" => "bearer " . $this->accessToken,
                         "Accept" => "application/json",
@@ -610,7 +624,12 @@ public function findProfileByPreferredUsername(
                 ]);
 
                 $result = json_decode((string)$response->getBody(), true);
-                
+
+                if (!is_array($result)) {
+                    Log::error('Mobilizon lieferte keine JSON-Antwort (HTTP ' . $response->getStatusCode() . ')');
+                    return ['error' => __('messages.mobilizon.invalidResponse', ['status' => $response->getStatusCode()])];
+                }
+
                 if ($this->isRateLimitError($result)) {
                     $retryCount++;
                     if ($retryCount <= $maxRetries) {
@@ -620,15 +639,15 @@ public function findProfileByPreferredUsername(
                         continue;
                     }
                 }
-                
-                return json_decode((string)$response->getBody(), true);
+
+                return $result;
             } catch (Throwable $e) {
                 Log::error($e->getMessage());
                 return ['error' => $e->getMessage()];
             }
         }
-        
-        return ['error' => 'Too many requests - max retries exceeded'];
+
+        return ['error' => __('messages.mobilizon.tooManyRequests')];
     }
 
     private function requestWithoutMedia(string $queryString, $token = true): array
@@ -651,7 +670,12 @@ public function findProfileByPreferredUsername(
                 ]);
 
                 $result = json_decode((string)$response->getBody(), true);
-                
+
+                if (!is_array($result)) {
+                    Log::error('Mobilizon lieferte keine JSON-Antwort (HTTP ' . $response->getStatusCode() . ')');
+                    return ['error' => __('messages.mobilizon.invalidResponse', ['status' => $response->getStatusCode()])];
+                }
+
                 if ($this->isRateLimitError($result)) {
                     $retryCount++;
                     if ($retryCount <= $maxRetries) {
@@ -661,14 +685,14 @@ public function findProfileByPreferredUsername(
                         continue;
                     }
                 }
-                
-                return json_decode((string)$response->getBody(), true);
+
+                return $result;
             } catch (Throwable $e) {
                 Log::error($e->getMessage());
                 return ['error' => $e->getMessage()];
             }
         }
-        
-        return ['error' => 'Too many requests - max retries exceeded'];
+
+        return ['error' => __('messages.mobilizon.tooManyRequests')];
     }
 }
